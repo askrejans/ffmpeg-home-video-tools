@@ -1,5 +1,7 @@
 # FFmpeg Home Video Tools
 
+Builds and tests run locally; see [local validation and packaging](docs/LOCAL_VALIDATION.md). Hosted GitHub build and release workflows are removed.
+
 Turn a folder of mixed home videos into **one polished movie**.
 
 `ffmpeg-video-processor` takes clips from phones, camcorders, DVDs, drones and old cameras, in any format and shape FFmpeg can read. It produces a single MP4:
