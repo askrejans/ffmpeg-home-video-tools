@@ -303,6 +303,7 @@ pub(crate) mod tests {
             output: Output::new("out.mp4"),
             audio: Default::default(),
             watermark: None,
+            look: crate::Look::None,
         }
     }
 

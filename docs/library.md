@@ -100,7 +100,8 @@ Hidden files and AppleDouble `._*` files inside folders are not listed. `discove
   "watermark": {                               // optional PNG burned into every frame
     "image": "logo.png", "anchor": "bottom_right",           // top_left | top_right | bottom_left | bottom_right
     "width_fraction": 0.22, "margin_fraction": 0.03, "opacity": 0.85
-  }
+  },
+  "look": "none"                               // optional: none | warm_film | golden_hour | cinema | vintage_tape | vivid | noir | soft_glow | festive
 }
 ```
 

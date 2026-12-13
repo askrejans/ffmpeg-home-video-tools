@@ -247,6 +247,7 @@ pub fn render_probed(
             title: project.output.title.as_deref(),
             stamp: stamp.as_ref(),
             intro: intro.as_ref(),
+            look: project.look,
             tonemap,
             hardware_decode: !options.no_hardware_decode,
             cancel,

@@ -1,6 +1,7 @@
 //! The description of a movie to render (serialisable as JSON).
 
 use crate::error::{Error, Result};
+use crate::look::Look;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -18,6 +19,9 @@ pub struct Project {
     pub audio: AudioOptions,
     #[serde(default)]
     pub watermark: Option<Watermark>,
+    /// Optional color-grading look applied to video clips.
+    #[serde(default)]
+    pub look: Look,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

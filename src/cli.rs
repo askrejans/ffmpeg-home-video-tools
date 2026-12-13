@@ -421,6 +421,7 @@ fn build_project(args: &RenderArgs, media: &[MediaInfo]) -> Result<Project> {
             margin_fraction: 0.03,
             opacity: 0.85,
         }),
+        look: ffmpeg_video_processor::Look::None,
     };
     project.validate()?;
     Ok(project)

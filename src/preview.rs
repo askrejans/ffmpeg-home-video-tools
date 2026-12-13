@@ -3,7 +3,7 @@
 use crate::encoders::{select_video_encoder, video_args};
 use crate::error::{Error, Result};
 use crate::events::{CancelToken, Event, EventSink, Stage};
-use crate::probe::{MediaInfo, VideoInfo};
+use crate::probe::{HdrTransfer, MediaInfo, VideoInfo};
 use crate::project::Quality;
 use crate::render::filters::{contain, rotation_filters};
 use crate::tools::FfmpegTools;
@@ -26,11 +26,14 @@ fn picture_chain(tools: &FfmpegTools, video: &VideoInfo, w: u32, h: u32) -> Stri
         chain.push("bwdif=mode=send_frame:deint=interlaced".to_string());
     }
     if video.hdr.is_some() && tools.has_filter("zscale") && tools.has_filter("tonemap") {
-        chain.push(
-            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,\
-             zscale=t=bt709:m=bt709:r=tv"
-                .to_string(),
-        );
+        let tin = match video.hdr {
+            Some(HdrTransfer::Hlg) => "arib-std-b67",
+            _ => "smpte2084",
+        };
+        chain.push(format!(
+            "zscale=tin={tin}:min=bt2020nc:pin=bt2020:t=linear:npl=100,format=gbrpf32le,\
+             zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+        ));
     }
     chain.extend(rotation_filters(video.manual_rotation));
     chain.push(format!(
@@ -199,22 +202,37 @@ pub fn proxy(
                 "96k",
             ]);
     }
+    let mut vargs = video_args(&encoder.id, 1_500 * h / 540, fps, Quality::Draft);
+    // Replace the default 2-second GOP with a 0.5-second GOP for smooth scrubbing.
+    if let Some(pos) = vargs.iter().position(|a| a == "-g")
+        && pos + 1 < vargs.len()
+    {
+        vargs[pos + 1] = (fps / 2).max(1).to_string();
+    } else {
+        vargs.extend(["-g".into(), (fps / 2).max(1).to_string()]);
+    }
     cmd.args([
         "-vf",
         &format!(
-            "fps=fps={fps}:start_time=0,{}",
+            "fps=fps={fps}:start_time=0,{},format=yuv420p",
             picture_chain(tools, video, w, h)
         ),
     ])
     .args(["-c:v", &encoder.codec])
-    .args(video_args(
-        &encoder.id,
-        1_500 * h / 540,
-        fps,
-        Quality::Draft,
-    ))
-    .args(["-g", &(fps / 2).max(1).to_string(), "-sn", "-dn"])
+    .args(vargs)
     .args([
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
+        "-color_range",
+        "tv",
+        "-tag:v",
+        "avc1",
+        "-sn",
+        "-dn",
         "-movflags",
         "+faststart",
         "-progress",

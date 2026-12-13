@@ -4,6 +4,7 @@ use crate::encoders::{VideoEncoder, video_args, video_bitrate_kbps};
 use crate::error::{Error, Result};
 use crate::events::{CancelToken, Event, EventSink, Stage};
 use crate::frame::{Stamp, frame_len};
+use crate::look::{Look, apply_yuv};
 use crate::plan::{RenderPlan, SegmentSource};
 use crate::project::Quality;
 use crate::render::decode::{ClipDecoder, DecodeSummary};
@@ -27,6 +28,7 @@ pub(crate) struct VideoJob<'a> {
     pub title: Option<&'a str>,
     pub stamp: Option<&'a Stamp>,
     pub intro: Option<&'a IntroSource>,
+    pub look: Look,
     pub tonemap: bool,
     pub hardware_decode: bool,
     pub cancel: &'a CancelToken,
@@ -38,9 +40,13 @@ enum Source {
 }
 
 impl Source {
-    fn next_frame(&mut self) -> Result<Vec<u8>> {
+    fn next_frame(&mut self, look: Look, width: u32, height: u32) -> Result<Vec<u8>> {
         match self {
-            Source::Clip(d) => d.next_frame(),
+            Source::Clip(d) => {
+                let mut frame = d.next_frame()?;
+                apply_yuv(look, &mut frame, width, height);
+                Ok(frame)
+            }
             Source::Intro(i) => i.next_frame(),
         }
     }
@@ -231,7 +237,7 @@ fn composite(
         let lead_in = if i > 0 { plan.joins[i - 1].frames } else { 0 };
         let lead_out = if i + 1 < n { plan.joins[i].frames } else { 0 };
         for _ in 0..segment.frames - lead_in - lead_out {
-            let frame = current.next_frame()?;
+            let frame = current.next_frame(job.look, w, h)?;
             send(frame, &mut done, clip, &mut *events, &mut last_report)?;
         }
         if i + 1 == n {
@@ -240,8 +246,8 @@ fn composite(
         let mut incoming = next.take().expect("next segment opened");
         let join = plan.joins[i];
         for k in 0..join.frames {
-            let a = current.next_frame()?;
-            let b = incoming.next_frame()?;
+            let a = current.next_frame(job.look, w, h)?;
+            let b = incoming.next_frame(job.look, w, h)?;
             let mut out = vec![0u8; frame_len(w, h)];
             let progress = (k as f32 + 0.5) / join.frames as f32;
             blend(join.kind, &a, &b, &mut out, w, h, progress, done);

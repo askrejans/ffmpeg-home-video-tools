@@ -26,6 +26,7 @@ fn project(clips: &[&str], out: &Path, w: u32, h: u32) -> Project {
         },
         audio: AudioOptions::default(),
         watermark: None,
+        look: ffmpeg_video_processor::Look::None,
     }
 }
 

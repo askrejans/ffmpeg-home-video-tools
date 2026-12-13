@@ -3,13 +3,25 @@
 //! Packed frames are converted through the same limited-range BT.709 YUV
 //! compositor used by the renderer. They must be opaque RGBA or BGRA.
 
-use crate::{Error, Result, project::TransitionKind};
+use crate::{Error, Look, Result, project::TransitionKind};
 use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
     Rgba,
     Bgra,
+}
+
+/// Apply a color-grading [`Look`] in-place to an opaque packed RGBA or BGRA frame.
+/// Dimensions must be even; output preserves channel order and opaque alpha.
+pub fn apply_look(
+    look: Look,
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+) -> Result<()> {
+    crate::look::apply_packed(look, pixels, width, height, format)
 }
 
 /// Blend two equally sized, tightly packed opaque frames. Dimensions must be

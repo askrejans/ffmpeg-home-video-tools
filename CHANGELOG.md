@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.0 — 2026-12-13
+
+Shared color-grading looks, proxy compatibility improvements and updated dependencies.
+
+### New
+- Public `look::Look` (`none`, `warm_film`, `golden_hour`, `cinema`, `vintage_tape`, `vivid`, `noir`, `soft_glow`, `festive`) and optional `Project.look` (defaults to `none` for backward-compatible Project JSON).
+- Public `compositor::apply_look` (and `look::apply_packed`) applies the exact same color matrix and radial vignette to packed RGBA/BGRA frames as the desktop YUV420p renderer.
+
+### Fixed
+- `preview::proxy` now forces `format=yuv420p`, writes BT.709 color metadata and `-tag:v avc1`, avoids duplicate `-g` GOP arguments, and passes explicit HDR input transfer/matrix/primaries to `zscale` when tone-mapping HDR clips — fixing playback on macOS AVFoundation for 10-bit, HDR, and non-4:2:0 sources.
+
+### Updated
+- Updated Rust crate dependencies to their latest compatible versions.
+
+### Rust API migration
+- `Project` adds `look: Look`; add `look: Look::None` to existing struct literals. Existing Project JSON without `look` deserializes as `Look::None`.
+
 ## 0.4.0 — 2026-10-08
 
 Shared rendering and soundtrack APIs for hosts that use native media codecs.
