@@ -11,7 +11,7 @@ use ffmpeg_video_processor::project::{
 use ffmpeg_video_processor::render::{RenderOptions, render_probed};
 use ffmpeg_video_processor::titles::TitleTemplate;
 use ffmpeg_video_processor::{
-    CancelToken, Error, Event, FfmpegTools, MediaInfo, Result, ToolPaths,
+    CancelToken, Error, Event, FfmpegTools, Look, MediaInfo, Result, ToolPaths,
 };
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -182,6 +182,13 @@ pub struct RenderArgs {
     /// Trim a clip: NAME=START-END in seconds (END optional), NAME = file name or path.
     #[arg(long, value_name = "NAME=START-END")]
     pub trim: Vec<String>,
+    /// Turn a clip clockwise: NAME=DEGREES (a multiple of 90), NAME = file name or path.
+    #[arg(long, value_name = "NAME=DEGREES")]
+    pub rotate: Vec<String>,
+    /// Colour look for the clips: none, warm_film, golden_hour, cinema, vintage_tape, vivid,
+    /// noir, soft_glow or festive.
+    #[arg(long, default_value = "none")]
+    pub look: String,
 
     /// Do not bring clips to a similar loudness before mixing.
     #[arg(long)]
@@ -336,6 +343,41 @@ fn parse_trims(specs: &[String]) -> Result<Vec<(String, Trim)>> {
         .collect()
 }
 
+fn parse_rotations(specs: &[String]) -> Result<Vec<(String, i32)>> {
+    specs
+        .iter()
+        .map(|spec| {
+            let (name, degrees) = spec
+                .rsplit_once('=')
+                .ok_or_else(|| invalid(format!("--rotate {spec:?} must look like NAME=DEGREES")))?;
+            let degrees = degrees
+                .trim()
+                .parse()
+                .map_err(|_| invalid(format!("bad angle in {spec:?}")))?;
+            Ok((name.to_string(), degrees))
+        })
+        .collect()
+}
+
+/// Whether an option's NAME (a file name or a path) means this clip.
+fn names(name: &str, path: &Path) -> bool {
+    Path::new(name) == path
+        || path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy() == name)
+}
+
+/// A NAME that matches no clip is a typo, not something to skip quietly.
+fn check_names<T>(option: &str, specs: &[(String, T)], media: &[MediaInfo]) -> Result<()> {
+    match specs
+        .iter()
+        .find(|(name, _)| !media.iter().any(|m| names(name, &m.path)))
+    {
+        Some((name, _)) => Err(invalid(format!("{option}: no clip is called {name:?}"))),
+        None => Ok(()),
+    }
+}
+
 fn build_project(args: &RenderArgs, media: &[MediaInfo]) -> Result<Project> {
     let output = args
         .output
@@ -351,24 +393,26 @@ fn build_project(args: &RenderArgs, media: &[MediaInfo]) -> Result<Project> {
         .into_iter()
         .find(|k| k.name() == args.transition.replace('-', "_"))
         .ok_or_else(|| invalid(format!("unknown transition {:?}", args.transition)))?;
+    let look = Look::ALL
+        .into_iter()
+        .find(|l| l.name() == args.look.replace('-', "_"))
+        .ok_or_else(|| invalid(format!("unknown look {:?}", args.look)))?;
     let trims = parse_trims(&args.trim)?;
+    check_names("--trim", &trims, media)?;
+    let rotations = parse_rotations(&args.rotate)?;
+    check_names("--rotate", &rotations, media)?;
     let clips = media
         .iter()
-        .map(|m| {
-            let name = m
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let trim = trims
+        .map(|m| Clip {
+            path: m.path.clone(),
+            trim: trims
                 .iter()
-                .find(|(n, _)| *n == name || Path::new(n) == m.path)
-                .map(|(_, t)| *t);
-            Clip {
-                path: m.path.clone(),
-                trim,
-                rotation: 0,
-            }
+                .find(|(name, _)| names(name, &m.path))
+                .map(|(_, trim)| *trim),
+            rotation: rotations
+                .iter()
+                .find(|(name, _)| names(name, &m.path))
+                .map_or(0, |(_, degrees)| *degrees),
         })
         .collect();
     let mut fields = BTreeMap::new();
@@ -421,7 +465,7 @@ fn build_project(args: &RenderArgs, media: &[MediaInfo]) -> Result<Project> {
             margin_fraction: 0.03,
             opacity: 0.85,
         }),
-        look: ffmpeg_video_processor::Look::None,
+        look,
     };
     project.validate()?;
     Ok(project)
@@ -713,6 +757,8 @@ fn cmd_process(cli: &Cli, args: &ProcessArgs) -> Result<()> {
         no_recursive: true,
         include_hidden: false,
         trim: Vec::new(),
+        rotate: Vec::new(),
+        look: "none".into(),
         no_level_clips: false,
         no_loudness: false,
         loudness: -23.0,

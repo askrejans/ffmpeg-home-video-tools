@@ -5,6 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -267,70 +268,133 @@ pub fn clip_gain(integrated: f64, target: f64) -> f32 {
         1.0
     }
 }
-fn next_stereo(reader: &mut impl Read) -> Result<Option<[f32; 2]>> {
-    let mut bytes = [0; 8];
-    if read_chunk(reader, &mut bytes)? == 0 {
-        return Ok(None);
-    }
-    let values = decode_floats(&bytes)?;
-    Ok(Some([values[0], values[1]]))
+/// Look-ahead of the limiter: 5 ms at 48 kHz.
+const LOOKAHEAD: usize = 240;
+/// Per-sample recovery of the limiter: a 50 ms release at 48 kHz.
+const RELEASE: f32 = 0.000_416_58;
+
+/// Stereo-linked peak limiter. Gain ramps down over the look-ahead before a
+/// peak arrives, so loud moments are turned down without an audible step.
+struct Limiter {
+    ceiling: f32,
+    /// Frames waiting for their look-ahead.
+    queue: VecDeque<[f32; 2]>,
+    /// Falling peaks inside the look-ahead window, with their frame numbers.
+    peaks: VecDeque<(u64, f32)>,
+    loaded: u64,
+    emitted: u64,
+    envelope: f32,
+    /// The last [`LOOKAHEAD`] envelope values and their sum.
+    history: VecDeque<f32>,
+    sum: f64,
 }
-/// Apply gain with a stereo-linked 5 ms lookahead limiter and 50 ms release.
-fn gain_limit(
+
+impl Limiter {
+    fn new(ceiling: f32) -> Self {
+        Self {
+            ceiling,
+            queue: VecDeque::with_capacity(LOOKAHEAD + 1),
+            peaks: VecDeque::new(),
+            loaded: 0,
+            emitted: 0,
+            envelope: 1.0,
+            history: VecDeque::with_capacity(LOOKAHEAD + 1),
+            sum: 0.0,
+        }
+    }
+
+    /// Highest gain that keeps `peak` under the ceiling.
+    fn allowed(&self, peak: f32) -> f32 {
+        if peak > self.ceiling {
+            self.ceiling / peak
+        } else {
+            1.0
+        }
+    }
+
+    /// Queue a frame; returns the frame leaving the look-ahead, if any.
+    fn push(&mut self, frame: [f32; 2]) -> Option<[f32; 2]> {
+        let peak = frame[0].abs().max(frame[1].abs());
+        while self.peaks.back().is_some_and(|p| p.1 <= peak) {
+            self.peaks.pop_back();
+        }
+        self.peaks.push_back((self.loaded, peak));
+        self.loaded += 1;
+        self.queue.push_back(frame);
+        if self.queue.len() > LOOKAHEAD {
+            self.pop()
+        } else {
+            None
+        }
+    }
+
+    /// Next limited frame. After the last [`Limiter::push`], call until `None`.
+    fn pop(&mut self) -> Option<[f32; 2]> {
+        let frame = self.queue.pop_front()?;
+        let required = self.allowed(self.peaks.front().map_or(0.0, |p| p.1));
+        if self.emitted == 0 {
+            // As if the first window had always been playing.
+            self.envelope = required;
+            self.history = std::iter::repeat_n(required, LOOKAHEAD).collect();
+            self.sum = f64::from(required) * LOOKAHEAD as f64;
+        } else {
+            self.envelope = required.min(self.envelope + (1.0 - self.envelope) * RELEASE);
+        }
+        self.history.push_back(self.envelope);
+        let oldest = self.history.pop_front().unwrap_or(self.envelope);
+        self.sum += f64::from(self.envelope) - f64::from(oldest);
+        if self.peaks.front().is_some_and(|p| p.0 == self.emitted) {
+            self.peaks.pop_front();
+        }
+        self.emitted += 1;
+        // Every envelope value in the average already allows for this frame; the
+        // direct bound only absorbs rounding.
+        let gain = ((self.sum / LOOKAHEAD as f64) as f32)
+            .min(self.allowed(frame[0].abs().max(frame[1].abs())));
+        Some([frame[0] * gain, frame[1] * gain])
+    }
+}
+
+/// Scale raw PCM by `gain`, limiting peaks when a `ceiling` is given.
+fn apply_gain(
     input: &Path,
     output: &Path,
     gain: f32,
-    ceiling: f32,
-    dynamic: bool,
+    ceiling: Option<f32>,
     cancel: &CancelToken,
 ) -> Result<()> {
-    use std::collections::VecDeque;
-    let mut reader = BufReader::new(File::open(input).map_err(dsp_error)?);
+    let mut reader = File::open(input).map_err(dsp_error)?;
     let mut writer = BufWriter::new(File::create(output).map_err(dsp_error)?);
-    let mut frames = VecDeque::new();
-    let mut peaks: VecDeque<(u64, f32)> = VecDeque::new();
-    let mut index = 0u64;
-    let mut loaded = 0u64;
-    let mut attenuation = 1.0f32;
-    let lookahead = if dynamic { 240 } else { 0 };
-    let mut load = |reader: &mut BufReader<File>,
-                    frames: &mut VecDeque<[f32; 2]>,
-                    peaks: &mut VecDeque<(u64, f32)>|
-     -> Result<bool> {
-        let Some(frame) = next_stereo(reader)? else {
-            return Ok(false);
-        };
-        let frame = [frame[0] * gain, frame[1] * gain];
-        let peak = frame[0].abs().max(frame[1].abs());
-        while peaks.back().is_some_and(|p| p.1 <= peak) {
-            peaks.pop_back();
-        }
-        peaks.push_back((loaded, peak));
-        loaded += 1;
-        frames.push_back(frame);
-        Ok(true)
-    };
-    for _ in 0..=lookahead {
-        if !load(&mut reader, &mut frames, &mut peaks)? {
+    let mut limiter = ceiling.map(Limiter::new);
+    let mut bytes = vec![0; 4800 * 8];
+    let mut limited = Vec::with_capacity(4800 * 2);
+    loop {
+        cancel.check()?;
+        let count = read_chunk(&mut reader, &mut bytes)?;
+        if count == 0 {
             break;
         }
+        let mut samples = decode_floats(&bytes[..count])?;
+        for s in &mut samples {
+            *s *= gain;
+        }
+        match limiter.as_mut() {
+            None => write_f32(&mut writer, &samples)?,
+            Some(limiter) => {
+                limited.clear();
+                for frame in samples.as_chunks::<2>().0 {
+                    limited.extend(limiter.push(*frame).into_iter().flatten());
+                }
+                write_f32(&mut writer, &limited)?;
+            }
+        }
     }
-    while let Some(frame) = frames.pop_front() {
-        if index.is_multiple_of(4800) {
-            cancel.check()?;
+    if let Some(mut limiter) = limiter {
+        limited.clear();
+        while let Some(frame) = limiter.pop() {
+            limited.extend(frame);
         }
-        let peak = peaks.front().map_or(0.0, |p| p.1);
-        let desired = if peak > ceiling { ceiling / peak } else { 1.0 };
-        attenuation = desired.min(attenuation + (1.0 - attenuation) * 0.00041658);
-        write_f32(
-            &mut writer,
-            &[frame[0] * attenuation, frame[1] * attenuation],
-        )?;
-        if peaks.front().is_some_and(|p| p.0 == index) {
-            peaks.pop_front();
-        }
-        index += 1;
-        load(&mut reader, &mut frames, &mut peaks)?;
+        write_f32(&mut writer, &limited)?;
     }
     writer.flush().map_err(dsp_error)
 }
@@ -387,14 +451,9 @@ pub fn normalize_pcm(
     let ceiling_db = target.map_or(-0.2, |t| t.true_peak);
     let dynamic = tp + 20.0 * f64::from(gain).log10() > ceiling_db;
     let limited = work.join("normalised.pcm");
-    gain_limit(
-        input,
-        &limited,
-        gain,
-        10f32.powf((ceiling_db as f32 - 0.1) / 20.0),
-        dynamic,
-        cancel,
-    )?;
+    // A plain gain keeps every sample exact when no peak needs taming.
+    let ceiling = dynamic.then(|| 10f32.powf((ceiling_db as f32 - 0.1) / 20.0));
+    apply_gain(input, &limited, gain, ceiling, cancel)?;
     let after = measure_file(&limited, cancel)?;
     let correction = (ceiling_db - true_peak_db(&after) - 0.02).min(0.0);
     let correction = 10f64.powf(correction / 20.0) as f32;
@@ -425,6 +484,9 @@ pub fn normalize_pcm(
         verify.add_frames_f32(&samples).map_err(dsp_error)?;
         write_f32(temp.as_file_mut(), &samples)?;
     }
+    // Long movies make this file several gigabytes; the encoder needs the room.
+    drop(reader);
+    let _ = std::fs::remove_file(&limited);
     verify.add_frames_f32(&[0.0; 128]).map_err(dsp_error)?;
     let output_peak = true_peak_db(&verify);
     if output_peak.is_finite() && output_peak > ceiling_db + 0.01 {
@@ -488,7 +550,9 @@ pub fn render_pcm(
     let files: Vec<_> = segments.iter().map(|s| s.pcm.clone()).collect();
     let program = work.join("program.pcm");
     mix_pcm(segments, fps, &files, &gains, &program, cancel)?;
-    normalize_pcm(&program, output, options.loudness, work, cancel)
+    let report = normalize_pcm(&program, output, options.loudness, work, cancel);
+    let _ = std::fs::remove_file(&program);
+    report
 }
 pub(crate) fn write_f32(out: &mut impl Write, samples: &[f32]) -> Result<()> {
     let mut bytes = Vec::with_capacity(samples.len() * 4);
@@ -539,6 +603,76 @@ mod tests {
         assert!((report.output_integrated.unwrap() + 23.0).abs() < 0.1);
         assert!(report.output_true_peak.unwrap() <= -1.0);
     }
+    #[test]
+    fn limiter_holds_the_ceiling_without_gain_steps() {
+        // Quiet tone, one sudden loud burst, quiet tone again.
+        let tone = |i: usize| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin();
+        let input: Vec<[f32; 2]> = (0..48_000)
+            .map(|i| {
+                let level = if (20_000..20_400).contains(&i) {
+                    2.0
+                } else {
+                    0.2
+                };
+                [tone(i) * level, tone(i) * level * 0.5]
+            })
+            .collect();
+        let mut limiter = Limiter::new(0.8);
+        let mut output: Vec<[f32; 2]> = input.iter().filter_map(|f| limiter.push(*f)).collect();
+        output.extend(std::iter::from_fn(|| limiter.pop()));
+        assert_eq!(output.len(), input.len());
+        assert!(
+            output
+                .iter()
+                .flatten()
+                .all(|s| s.abs() <= 0.8 + f32::EPSILON)
+        );
+        let gains: Vec<f32> = input
+            .iter()
+            .zip(&output)
+            .filter(|(i, _)| i[0].abs() > 0.01)
+            .map(|(i, o)| o[0] / i[0])
+            .collect();
+        assert!(gains.iter().any(|g| *g < 0.45), "the burst was limited");
+        assert!((gains[0] - 1.0).abs() < 1e-4, "quiet sound is untouched");
+        let step = gains
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < 0.05, "gain jumped by {step}");
+    }
+
+    #[test]
+    fn normalising_leaves_only_the_finished_soundtrack() {
+        let directory = tempfile::tempdir().unwrap();
+        let work = directory.path().join("work");
+        let pcm = directory.path().join("clip.pcm");
+        let mut file = File::create(&pcm).unwrap();
+        for index in 0..48_000 {
+            // Sparse clicks: loud peaks over a low average force limiting.
+            let s = if index % 4_800 == 0 { 0.9 } else { 0.002 };
+            write_f32(&mut file, &[s, -s]).unwrap();
+        }
+        let segments = [PcmSegment {
+            pcm: Some(pcm),
+            frames: 30,
+            overlap_frames: 0,
+            level: true,
+        }];
+        let report = render_pcm(
+            &segments,
+            30,
+            &AudioOptions::default(),
+            &work,
+            &directory.path().join("movie.wav"),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(report.normalization.as_deref(), Some("dynamic"));
+        assert!(report.output_true_peak.unwrap() <= -1.0 + 0.01);
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+    }
+
     #[test]
     fn gain_and_bounds_are_shared() {
         assert!((clip_gain(-40.0, -23.0) - 10f32.powf(12.0 / 20.0)).abs() < 0.0001);

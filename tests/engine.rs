@@ -329,6 +329,29 @@ fn cancelling_stops_and_cleans_up() {
     );
 }
 
+/// Cancelling during encoder detection must not look like a missing encoder.
+#[cfg(unix)]
+#[test]
+fn cancelling_encoder_detection_reports_cancelled() {
+    use ffmpeg_video_processor::ToolPaths;
+    use ffmpeg_video_processor::encoders::{select_audio_encoder, select_video_encoder};
+    let tools = require_ffmpeg!();
+    // A path of its own keeps other tests from having filled the encoder cache.
+    let link = out_dir().join("ffmpeg");
+    std::os::unix::fs::symlink(tools.ffmpeg_path(), &link).unwrap();
+    let tools = FfmpegTools::locate(&ToolPaths {
+        ffmpeg: Some(link),
+        ffprobe: Some(tools.ffprobe_path().to_path_buf()),
+    })
+    .unwrap();
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let audio = select_audio_encoder(&tools, &cancel).unwrap_err();
+    assert_eq!(audio.code(), "cancelled");
+    let video = select_video_encoder(&tools, 640, 360, None, &cancel).unwrap_err();
+    assert_eq!(video.code(), "cancelled");
+}
+
 #[test]
 fn existing_outputs_are_never_overwritten() {
     let tools = require_ffmpeg!();
@@ -365,6 +388,23 @@ fn previews() {
     let media = probe(&tools, &corpus().path("rotated90.mp4"), &c).unwrap();
     let thumb = preview::thumbnail(&tools, &media, 0.5, 200, &dir.join("t.jpg"), &c).unwrap();
     assert_eq!(probe_entry(&thumb, "v:0", "width,height"), "200,356");
+    // Sound that outlasts the picture: the requested moment has no frame.
+    let mut longer = media.clone();
+    longer.duration = 60.0;
+    let late = preview::thumbnail(&tools, &longer, 50.0, 200, &dir.join("late.jpg"), &c).unwrap();
+    assert_eq!(probe_entry(&late, "v:0", "width,height"), "200,356");
+    // A failed preview leaves nothing behind.
+    let mut gone = media.clone();
+    gone.path = dir.join("missing.mp4");
+    assert!(preview::thumbnail(&tools, &gone, 0.0, 200, &dir.join("no.jpg"), &c).is_err());
+    let hidden = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().contains("partial")
+        })
+        .count();
+    assert_eq!(hidden, 0);
     let strip = preview::filmstrip(&tools, &media, 6, 60, &dir.join("strip"), "f", &c).unwrap();
     assert!(strip.len() >= 5, "{}", strip.len());
     let dv = probe(&tools, &corpus().path("camcorder.dv"), &c).unwrap();

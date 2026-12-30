@@ -153,6 +153,10 @@ pub(crate) fn render_video(
 
     let result = composite(job, w, h, &tx, events);
     drop(tx);
+    if matches!(result, Err(Error::Cancelled)) {
+        // Unblocks the writer at once instead of encoding the queued frames.
+        encoder.kill();
+    }
     let written = writer
         .join()
         .unwrap_or_else(|_| Err(std::io::Error::other("writer panicked")));
@@ -163,10 +167,7 @@ pub(crate) fn render_video(
             written.map_err(|e| Error::io("sending frames to the encoder", e))?;
             Ok(summaries)
         }
-        Err(Error::Cancelled) => {
-            encoder.kill();
-            Err(Error::Cancelled)
-        }
+        Err(Error::Cancelled) => Err(Error::Cancelled),
         Err(e) => {
             if matches!(e, Error::Io { .. }) {
                 // Probably the encoder died; prefer its message.

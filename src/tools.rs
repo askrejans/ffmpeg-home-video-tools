@@ -199,6 +199,8 @@ pub(crate) fn file_url(path: &Path) -> OsString {
 pub(crate) struct ToolCommand {
     tool: &'static str,
     cmd: Command,
+    /// Inherited descriptors exist on Unix only; elsewhere inputs are paths.
+    #[cfg(unix)]
     access: InputAccess,
     #[cfg(unix)]
     fds: Vec<command_fds::FdMapping>,
@@ -207,7 +209,11 @@ pub(crate) struct ToolCommand {
 }
 
 impl ToolCommand {
-    fn new(tool: &'static str, path: &Path, access: InputAccess) -> Self {
+    fn new(
+        tool: &'static str,
+        path: &Path,
+        #[cfg_attr(not(unix), allow(unused_variables))] access: InputAccess,
+    ) -> Self {
         let mut cmd = Command::new(path);
         cmd.stdin(Stdio::null());
         #[cfg(windows)]
@@ -219,6 +225,7 @@ impl ToolCommand {
         Self {
             tool,
             cmd,
+            #[cfg(unix)]
             access,
             #[cfg(unix)]
             fds: Vec::new(),

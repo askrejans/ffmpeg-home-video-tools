@@ -20,6 +20,7 @@ use crate::titles::{TitleRenderer, TitleTemplate};
 use crate::tools::FfmpegTools;
 use rayon::prelude::*;
 use serde::Serialize;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// Runtime options that are not part of the movie description.
@@ -279,6 +280,7 @@ pub fn render_probed(
     events(Event::Stage {
         stage: Stage::Finishing,
     });
+    cancel.check()?;
     let size_bytes = std::fs::metadata(&rendered).map(|m| m.len()).unwrap_or(0);
     let output = move_into_place(&rendered, &destination, project.output.overwrite)?;
     if options.keep_work_dir {
@@ -321,66 +323,123 @@ fn destination_path(requested: &Path, overwrite: bool) -> Result<PathBuf> {
     if path.extension().is_none() {
         path.set_extension("mp4");
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| Error::io(format!("creating {}", parent.display()), e))?;
-    }
-    if overwrite || !path.exists() {
+    std::fs::create_dir_all(folder_of(&path))
+        .map_err(|e| Error::io(format!("creating {}", folder_of(&path).display()), e))?;
+    if overwrite {
         return Ok(path);
     }
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    for n in 2.. {
-        let candidate = path.with_file_name(format!("{stem} ({n}).{ext}"));
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    unreachable!()
+    Ok((1..)
+        .map(|n| numbered(&path, n))
+        .find(|candidate| !candidate.exists())
+        .expect("some number is free"))
 }
 
-/// Move the verified file into place without ever leaving a partial file at
-/// the destination.
-fn move_into_place(from: &Path, to: &Path, overwrite: bool) -> Result<PathBuf> {
-    let to = if overwrite {
-        to.to_path_buf()
-    } else {
-        destination_path(to, false)?
-    };
-    if std::fs::rename(from, &to).is_ok() {
-        return Ok(to);
+fn folder_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// `Movie.mp4`, `Movie (2).mp4`, `Movie (3).mp4`…
+fn numbered(path: &Path, n: u32) -> PathBuf {
+    if n < 2 {
+        return path.to_path_buf();
     }
-    // Different volume: copy next to the destination, then rename.
-    let partial = to.with_file_name(format!(
-        ".{}.partial",
-        to.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+    let text = |part: Option<&std::ffi::OsStr>| {
+        part.map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
-    ));
-    std::fs::copy(from, &partial).map_err(|e| {
-        let _ = std::fs::remove_file(&partial);
-        Error::io(format!("copying the movie to {}", to.display()), e)
-    })?;
-    std::fs::rename(&partial, &to).map_err(|e| Error::io(format!("saving {}", to.display()), e))?;
+    };
+    path.with_file_name(format!(
+        "{} ({n}).{}",
+        text(path.file_stem()),
+        text(path.extension())
+    ))
+}
+
+/// Move the verified file into place without ever showing a partial movie at
+/// the destination or replacing a file that appeared in the meantime.
+fn move_into_place(from: &Path, to: &Path, overwrite: bool) -> Result<PathBuf> {
+    if same_volume(from, folder_of(to))
+        && let Ok(saved) = claim(from, to, overwrite)
+    {
+        return Ok(saved);
+    }
+    // Another volume: copy next to the destination, then rename there.
+    let copying = |e| Error::io(format!("copying the movie to {}", to.display()), e);
+    let partial = tempfile::Builder::new()
+        .prefix(".")
+        .suffix(".partial")
+        .tempfile_in(folder_of(to))
+        .map_err(copying)?
+        .into_temp_path();
+    std::fs::copy(from, &partial).map_err(copying)?;
+    File::open(&partial)
+        .and_then(|f| f.sync_all())
+        .map_err(copying)?;
+    let saved = claim(&partial, to, overwrite)
+        .map_err(|e| Error::io(format!("saving {}", to.display()), e))?;
     let _ = std::fs::remove_file(from);
-    Ok(to)
+    Ok(saved)
+}
+
+/// Rename `from` to `to`, or to the first free numbered name. A free name is
+/// reserved with an empty file first, which works on every file system,
+/// including the exFAT drives that have neither hard links nor exclusive
+/// renames.
+fn claim(from: &Path, to: &Path, overwrite: bool) -> std::io::Result<PathBuf> {
+    if overwrite {
+        std::fs::rename(from, to)?;
+        return Ok(to.to_path_buf());
+    }
+    let mut n = 1;
+    loop {
+        let candidate = numbered(to, n);
+        match File::create_new(&candidate) {
+            Ok(reserved) => {
+                drop(reserved);
+                return match std::fs::rename(from, &candidate) {
+                    Ok(()) => Ok(candidate),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&candidate);
+                        Err(e)
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The closest folder of `path` that already exists.
+fn existing(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|p| p.exists())
 }
 
 fn available(path: &Path) -> Option<u64> {
-    let mut probe = Some(path);
-    while let Some(p) = probe {
-        if p.exists() {
-            return fs4::available_space(p).ok();
-        }
-        probe = p.parent();
+    fs4::available_space(existing(path)?).ok()
+}
+
+/// Whether a file can be renamed from `a` to `b` without copying it.
+fn same_volume(a: &Path, b: &Path) -> bool {
+    let (Some(a), Some(b)) = (existing(a), existing(b)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if a.dev() == b.dev())
     }
-    None
+    #[cfg(not(unix))]
+    {
+        let root = |p: &Path| {
+            let full = p.canonicalize().ok()?;
+            full.components()
+                .next()
+                .map(|c| c.as_os_str().to_ascii_lowercase())
+        };
+        matches!((root(a), root(b)), (Some(a), Some(b)) if a == b)
+    }
 }
 
 /// Make sure the work folder and destination have room.
@@ -390,42 +449,35 @@ fn check_space(
     work: &Path,
     destination: &Path,
 ) -> Result<()> {
-    let seconds = plan.duration_seconds();
-    let video = (f64::from(video_bitrate_kbps(
+    const MARGIN: u64 = 64 * 1024 * 1024;
+    let kbps = f64::from(video_bitrate_kbps(
         plan.width,
         plan.height,
         plan.fps,
         project.output.quality,
-    )) * 1.5
-        + 256.0)
-        * 1000.0
-        / 8.0
-        * seconds;
-    // Segment PCM plus the mixed soundtrack, 32-bit float stereo at 48 kHz.
-    let audio = plan.total_samples() as f64 * 8.0 * 2.0;
-    let margin = 64.0 * 1024.0 * 1024.0;
-    let work_needed = (video + audio + margin) as u64;
-    let dest_needed = (video + margin) as u64;
-    let same_volume = available(work) == available(destination.parent().unwrap_or(destination));
-    for (path, needed) in [
-        (
-            work.to_path_buf(),
-            if same_volume {
-                work_needed + dest_needed
-            } else {
-                work_needed
-            },
-        ),
-        (
-            destination.parent().unwrap_or(destination).to_path_buf(),
-            dest_needed,
-        ),
-    ] {
-        if let Some(free) = available(&path)
+    ));
+    let movie = ((kbps * 1.5 + 256.0) * 1000.0 / 8.0 * plan.duration_seconds()) as u64;
+    // Mixed, limited and finished soundtracks as 32-bit float stereo at 48 kHz.
+    // They are deleted before the picture is written.
+    let sound = plan.total_samples() * 8 * 3;
+    let folder = folder_of(destination);
+    let (work_free, folder_free) = (available(work), available(folder));
+    // Volumes that share one pool of free space (APFS) report the same number.
+    let shared_pool =
+        matches!((work_free, folder_free), (Some(a), Some(b)) if a.abs_diff(b) < MARGIN);
+    let mut needs = vec![(work, work_free, movie.max(sound) + MARGIN)];
+    if !same_volume(work, folder) {
+        if shared_pool {
+            needs[0].2 = (movie * 2).max(sound) + MARGIN;
+        }
+        needs.push((folder, folder_free, movie + MARGIN));
+    }
+    for (path, free, needed) in needs {
+        if let Some(free) = free
             && free < needed
         {
             return Err(Error::DiskFull {
-                path,
+                path: path.to_path_buf(),
                 needed_mb: needed / 1_048_576,
                 available_mb: free / 1_048_576,
             });
@@ -468,5 +520,49 @@ mod tests {
         assert_eq!(out, dir.path().join("Out (2).mp4"));
         assert_eq!(std::fs::read(dir.path().join("Out.mp4")).unwrap(), b"old");
         assert!(!src.exists());
+        std::fs::write(&src, b"again").unwrap();
+        let out = move_into_place(&src, &dir.path().join("Out.mp4"), true).unwrap();
+        assert_eq!(std::fs::read(out).unwrap(), b"again");
+    }
+
+    #[test]
+    fn a_failed_claim_leaves_no_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let wanted = dir.path().join("Out.mp4");
+        assert!(claim(&dir.path().join("missing.mp4"), &wanted, false).is_err());
+        assert!(!wanted.exists());
+    }
+
+    #[test]
+    fn volumes_are_compared_through_missing_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("not/yet/created");
+        assert!(same_volume(dir.path(), &missing));
+        assert_eq!(existing(&missing), Some(dir.path()));
+    }
+
+    /// Set `TEST_OTHER_VOLUME` to a folder on a different volume, ideally exFAT.
+    #[test]
+    #[ignore = "needs a second volume"]
+    fn moves_to_another_volume_without_overwriting() {
+        let other = PathBuf::from(std::env::var("TEST_OTHER_VOLUME").unwrap());
+        let folder = tempfile::tempdir_in(other).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!same_volume(dir.path(), folder.path()));
+        let src = dir.path().join("work.mp4");
+        std::fs::write(&src, b"movie").unwrap();
+        std::fs::write(folder.path().join("Out.mp4"), b"old").unwrap();
+        let out = move_into_place(&src, &folder.path().join("Out.mp4"), false).unwrap();
+        assert_eq!(out, folder.path().join("Out (2).mp4"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"movie");
+        assert!(!src.exists());
+        // macOS adds `._` companions on file systems without extended attributes.
+        let mut names: Vec<_> = std::fs::read_dir(folder.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.starts_with("._"))
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Out (2).mp4", "Out.mp4"]);
     }
 }

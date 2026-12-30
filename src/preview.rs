@@ -3,9 +3,9 @@
 use crate::encoders::{select_video_encoder, video_args};
 use crate::error::{Error, Result};
 use crate::events::{CancelToken, Event, EventSink, Stage};
-use crate::probe::{HdrTransfer, MediaInfo, VideoInfo};
+use crate::probe::{MediaInfo, VideoInfo};
 use crate::project::Quality;
-use crate::render::filters::{contain, rotation_filters};
+use crate::render::filters::{contain, rotation_filters, tonemap_filters};
 use crate::tools::FfmpegTools;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -25,15 +25,11 @@ fn picture_chain(tools: &FfmpegTools, video: &VideoInfo, w: u32, h: u32) -> Stri
     if video.interlaced {
         chain.push("bwdif=mode=send_frame:deint=interlaced".to_string());
     }
-    if video.hdr.is_some() && tools.has_filter("zscale") && tools.has_filter("tonemap") {
-        let tin = match video.hdr {
-            Some(HdrTransfer::Hlg) => "arib-std-b67",
-            _ => "smpte2084",
-        };
-        chain.push(format!(
-            "zscale=tin={tin}:min=bt2020nc:pin=bt2020:t=linear:npl=100,format=gbrpf32le,\
-             zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
-        ));
+    if let Some(transfer) = video.hdr
+        && tools.has_filter("zscale")
+        && tools.has_filter("tonemap")
+    {
+        chain.push(tonemap_filters(transfer));
     }
     chain.extend(rotation_filters(video.manual_rotation));
     chain.push(format!(
@@ -54,33 +50,50 @@ fn size_for_height(video: &VideoInfo, height: u32) -> (u32, u32) {
     (w, h)
 }
 
-fn temp_sibling(out: &Path) -> PathBuf {
-    let name = out
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    out.with_file_name(format!(
-        ".{name}.partial.{}",
-        out.extension()
-            .map(|e| e.to_string_lossy())
-            .unwrap_or_default()
-    ))
-}
+/// A file written next to its destination and renamed once complete. Dropping
+/// it earlier (failure or cancellation) removes the unfinished file.
+struct Partial(PathBuf);
 
-fn finish_file(tmp: &Path, out: &Path) -> Result<PathBuf> {
-    if std::fs::metadata(tmp).map(|m| m.len() == 0).unwrap_or(true) {
-        let _ = std::fs::remove_file(tmp);
-        return Err(Error::ToolFailed {
-            tool: "ffmpeg",
-            status: None,
-            stderr: "no picture was produced".into(),
-        });
+impl Partial {
+    fn beside(out: &Path) -> Self {
+        let name = out
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Self(out.with_file_name(format!(
+            ".{name}.partial.{}",
+            out.extension()
+                .map(|e| e.to_string_lossy())
+                .unwrap_or_default()
+        )))
     }
-    std::fs::rename(tmp, out).map_err(|e| Error::io(format!("saving {}", out.display()), e))?;
-    Ok(out.to_path_buf())
+
+    fn is_empty(&self) -> bool {
+        std::fs::metadata(&self.0).map_or(true, |m| m.len() == 0)
+    }
+
+    fn finish(self, out: &Path) -> Result<PathBuf> {
+        if self.is_empty() {
+            return Err(Error::ToolFailed {
+                tool: "ffmpeg",
+                status: None,
+                stderr: "no picture was produced".into(),
+            });
+        }
+        std::fs::rename(&self.0, out)
+            .map_err(|e| Error::io(format!("saving {}", out.display()), e))?;
+        Ok(out.to_path_buf())
+    }
 }
 
-/// Save one JPEG frame at `at` seconds, `width` pixels wide.
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Save one JPEG frame at `at` seconds, `width` pixels wide. When the picture
+/// ends before `at` (the sound can outlast it), the first frame is used.
 pub fn thumbnail(
     tools: &FfmpegTools,
     media: &MediaInfo,
@@ -92,21 +105,29 @@ pub fn thumbnail(
     let video = video_of(media)?;
     let (w, h) = size_for_width(video, width);
     let at = at.clamp(0.0, (media.duration - 0.1).max(0.0));
-    let tmp = temp_sibling(out);
-    let mut cmd = tools.ffmpeg();
-    cmd.args(["-ss", &format!("{at:.3}")]);
-    cmd.input(&media.path)?;
-    cmd.args([
-        "-map",
-        &format!("0:{}", video.stream_index),
-        "-frames:v",
-        "1",
-    ])
-    .args(["-vf", &picture_chain(tools, video, w, h), "-q:v", "3"])
-    .args(["-f", "image2", "-update", "1", "-y"])
-    .output_path(&tmp);
-    cmd.run(cancel)?;
-    finish_file(&tmp, out)
+    let tmp = Partial::beside(out);
+    for at in [at, 0.0] {
+        let mut cmd = tools.ffmpeg();
+        cmd.args(["-ss", &format!("{at:.3}")]);
+        cmd.input(&media.path)?;
+        cmd.args([
+            "-map",
+            &format!("0:{}", video.stream_index),
+            "-frames:v",
+            "1",
+        ])
+        .args(["-vf", &picture_chain(tools, video, w, h), "-q:v", "3"])
+        .args(["-f", "image2", "-update", "1", "-y"])
+        .output_path(&tmp.0);
+        match cmd.run(cancel) {
+            Ok(()) if at == 0.0 || !tmp.is_empty() => break,
+            // FFmpeg fails when there is no picture to encode.
+            Ok(()) => {}
+            Err(Error::ToolFailed { .. }) if at > 0.0 => {}
+            Err(e) => return Err(e),
+        }
+    }
+    tmp.finish(out)
 }
 
 /// Save `count` evenly spaced JPEG frames, `height` pixels high, as
@@ -185,7 +206,7 @@ pub fn proxy(
     let (w, h) = contain(f64::from(w) / f64::from(h), w.min(1920), h);
     let fps = crate::plan::auto_frame_rate(&[(video.frame_rate, 1.0)]);
     let encoder = select_video_encoder(tools, w, h, None, cancel)?;
-    let tmp = temp_sibling(out);
+    let tmp = Partial::beside(out);
     let mut cmd = tools.ffmpeg();
     cmd.input(&media.path)?;
     cmd.args(["-map", &format!("0:{}", video.stream_index)]);
@@ -242,7 +263,7 @@ pub fn proxy(
         "mp4",
         "-y",
     ])
-    .output_path(&tmp);
+    .output_path(&tmp.0);
     let mut running = cmd.spawn(Stdio::null(), Stdio::piped())?;
     let stdout = running.take_stdout().expect("piped stdout");
     let (from, to) = Stage::Video.span();
@@ -270,9 +291,6 @@ pub fn proxy(
             });
         }
     }
-    if let Err(e) = running.wait(cancel) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    finish_file(&tmp, out)
+    running.wait(cancel)?;
+    tmp.finish(out)
 }

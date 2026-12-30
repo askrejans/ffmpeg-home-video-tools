@@ -138,11 +138,11 @@ let outcome = render_probed(&tools, &project, &media, &options, &mut sink, &canc
 2. Pick the best working encoders:
    - Video: one trial encode per canvas size, cached.
    - Audio: `aac_at`, then `aac_mf`, then `aac`.
-3. Check free space in the work folder and the destination.
+3. Check free space in the work folder and the destination, before any encoding starts.
 4. Render the soundtrack.
 5. Stream video frames into one encoder.
 6. Verify the result.
-7. Move it into place (copy, then rename across volumes).
+7. Move it into place. On the same volume this is a rename. On another volume the movie is copied next to its destination and then renamed. A file that already exists, or appears in the meantime, is never replaced unless `overwrite` is set. This also works on file systems without hard links, such as exFAT.
 
 The work folder is always removed, including on failure and cancellation.
 
@@ -230,8 +230,8 @@ processing without spawning FFmpeg.
 - Per-clip levelling uses EBU R128 and a gain cap of ±12 dB. Crossfades use
   equal-power envelopes and cuts use the same 8 ms micro-fades on every host.
 - The whole soundtrack is measured, normalised, and measured again. Pure gain
-  is used when possible; a stereo-linked 5 ms lookahead limiter with 50 ms
-  release handles peaks. A final measured correction keeps the interpolated
+  is used when possible; a stereo-linked 5 ms lookahead limiter with a smooth
+  attack and 50 ms release handles peaks. A final measured correction keeps the interpolated
   true peak within the target. This shared PCM normaliser also supplies the
   process-based renderer; FFmpeg only encodes its finished float WAV.
 - The normaliser reports measured input and output integrated loudness and

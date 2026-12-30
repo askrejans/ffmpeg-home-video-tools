@@ -154,3 +154,36 @@ fn probe_json_and_errors() {
         .failure()
         .stderr(predicate::str::contains("error:"));
 }
+
+#[test]
+fn looks_and_rotations_reach_the_project_and_typos_are_reported() {
+    let _tools = require_ffmpeg!();
+    let input = folder(&["tiny.avi"]);
+    let out = tempfile::tempdir().unwrap().keep();
+    let saved = out.join("project.json");
+    let render = |extra: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["render", "--dry-run", "--no-tui", "--save-project"])
+            .arg(&saved)
+            .arg("-o")
+            .arg(out.join("movie.mp4"))
+            .args(extra)
+            .arg(&input);
+        command.assert()
+    };
+    render(&["--look", "warm-film", "--rotate", "tiny.avi=90"]).success();
+    let project: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    assert_eq!(project["look"], "warm_film");
+    assert_eq!(project["clips"][0]["rotation"], 90);
+    render(&["--look", "sepia"])
+        .failure()
+        .stderr(predicate::str::contains("unknown look"));
+    render(&["--trim", "tinny.avi=1-2"])
+        .failure()
+        .stderr(predicate::str::contains("no clip is called"));
+    render(&["--rotate", "tiny.avi=45"])
+        .failure()
+        .stderr(predicate::str::contains("multiple of 90"));
+}

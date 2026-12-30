@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.0 — 2026-12-30
+
+Safer saving, accurate free-space checks, a smoother limiter and more command-line options.
+
+### New
+- CLI `render --look` applies a colour look, and `render --rotate NAME=DEGREES` turns a clip clockwise.
+- Public `VERSION` constant for host diagnostics and cache keys.
+
+### Fixed
+- Cancelling while encoders are being detected now reports `cancelled` instead of `encoder_unavailable`.
+- Saving never replaces a file that appears at the destination during a render, and works on file systems without hard links or exclusive renames, such as exFAT.
+- The free-space check no longer asks for twice the movie size when the work folder and destination share a volume, and it recognises separate volumes that share one pool of free space.
+- The peak limiter ramps its gain down over the 5 ms look-ahead instead of dropping it in one step. Soundtracks that need only a plain gain are no longer limited near the ceiling.
+- Intermediate soundtrack files are deleted as soon as they are used. They could keep several gigabytes occupied during long renders.
+- `preview::thumbnail` falls back to the first frame when the requested moment lies after the end of the picture, and failed previews no longer leave partial files behind.
+- CLI `--trim` with a name that matches no clip is now an error instead of being ignored.
+
+### Updated
+- Every Rust dependency is at its latest compatible release, including `walkdir` 3.
+
+### Compatibility
+- Project JSON and the Rust API are unchanged. Normalised soundtracks that need limiting differ slightly from 0.5.0.
+
 ## 0.5.0 — 2026-12-13
 
 Shared color-grading looks, proxy compatibility improvements and updated dependencies.

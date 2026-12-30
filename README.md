@@ -77,6 +77,8 @@ Main `render` options:
 | `--title`, `--subtitle`, `--date`, `--template` | Animated intro. Built-in templates: `clean`, `cinematic`, `retro`; or a template folder. `--intro-only` renders just the intro. |
 | `--sort` | `recorded` (default), `name` (natural order) or `as-given` |
 | `--trim NAME=START-END` | Keep part of a clip (seconds; `END` optional); repeatable |
+| `--rotate NAME=DEGREES` | Turn a clip clockwise by a multiple of 90; repeatable |
+| `--look` | Colour look for the clips: `none` (default), `warm_film`, `golden_hour`, `cinema`, `vintage_tape`, `vivid`, `noir`, `soft_glow` or `festive` |
 | `--loudness`, `--true-peak`, `--no-loudness`, `--no-level-clips` | Loudness targets and switches |
 | `--watermark PNG` | Burn an image into the lower-right corner |
 | `--encoder` | Force an FFmpeg encoder; otherwise the best working one is picked |

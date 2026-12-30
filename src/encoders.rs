@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use crate::events::CancelToken;
 use crate::project::Quality;
-use crate::tools::FfmpegTools;
+use crate::tools::{FfmpegTools, ToolCommand};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -210,6 +210,15 @@ fn cache() -> &'static Mutex<HashMap<Key, VideoEncoder>> {
     CACHE.get_or_init(Default::default)
 }
 
+/// Whether a trial encode worked. Cancelling is not an encoder failure.
+fn passes(trial: ToolCommand, cancel: &CancelToken) -> Result<bool> {
+    match trial.run(cancel) {
+        Ok(()) => Ok(true),
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        Err(_) => Ok(false),
+    }
+}
+
 /// Encode a few frames to prove an encoder works at this size.
 fn trial_video(
     tools: &FfmpegTools,
@@ -218,7 +227,7 @@ fn trial_video(
     w: u32,
     h: u32,
     cancel: &CancelToken,
-) -> bool {
+) -> Result<bool> {
     let mut cmd = tools.ffmpeg();
     cmd.args([
         "-f",
@@ -229,7 +238,7 @@ fn trial_video(
     .args(["-frames:v", "8", "-c:v", codec])
     .args(video_args(id, 2_000, 30, Quality::Draft))
     .args(["-f", "null", "-"]);
-    cmd.run(cancel).is_ok()
+    passes(cmd, cancel)
 }
 
 /// The best working H.264 encoder for a `width`×`height` canvas. `forced`
@@ -268,7 +277,7 @@ pub fn select_video_encoder(
     }
     for (id, codec, hardware) in video_candidates() {
         cancel.check()?;
-        if available.contains(*codec) && trial_video(tools, id, codec, width, height, cancel) {
+        if available.contains(*codec) && trial_video(tools, id, codec, width, height, cancel)? {
             let chosen = VideoEncoder {
                 id: id.to_string(),
                 codec: codec.to_string(),
@@ -293,7 +302,7 @@ pub fn working_video_encoders(
     let mut out = Vec::new();
     for (id, codec, hardware) in video_candidates() {
         cancel.check()?;
-        if available.contains(*codec) && trial_video(tools, id, codec, width, height, cancel) {
+        if available.contains(*codec) && trial_video(tools, id, codec, width, height, cancel)? {
             out.push(VideoEncoder {
                 id: id.to_string(),
                 codec: codec.to_string(),
@@ -326,7 +335,7 @@ pub fn select_audio_encoder(tools: &FfmpegTools, cancel: &CancelToken) -> Result
             "0.2",
         ])
         .args(["-c:a", codec, "-b:a", "192k", "-f", "null", "-"]);
-        if cmd.run(cancel).is_ok() {
+        if passes(cmd, cancel)? {
             chosen
                 .lock()
                 .expect("cache")

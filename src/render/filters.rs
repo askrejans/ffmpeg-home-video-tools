@@ -102,21 +102,27 @@ pub(crate) fn rotation_filters(rotation: u32) -> Vec<String> {
     }
 }
 
+/// HDR to BT.709 SDR. The input tags are explicit because many phone clips
+/// carry incomplete colour metadata.
+pub(crate) fn tonemap_filters(transfer: HdrTransfer) -> String {
+    let tin = match transfer {
+        HdrTransfer::Hlg => "arib-std-b67",
+        HdrTransfer::Pq => "smpte2084",
+    };
+    format!(
+        "zscale=tin={tin}:min=bt2020nc:pin=bt2020:t=linear:npl=100,format=gbrpf32le,\
+         zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+    )
+}
+
 /// Deinterlace, tone-map, orient and resample time before canvas scaling.
 fn prelude(video: &VideoInfo, fps: u32, tonemap: bool) -> Vec<String> {
     let mut chain = Vec::new();
     if video.interlaced {
         chain.push("bwdif=mode=send_frame:parity=auto:deint=interlaced".to_string());
     }
-    if tonemap && video.hdr.is_some() {
-        let tin = match video.hdr {
-            Some(HdrTransfer::Hlg) => "arib-std-b67",
-            _ => "smpte2084",
-        };
-        chain.push(format!(
-            "zscale=tin={tin}:min=bt2020nc:pin=bt2020:t=linear:npl=100,format=gbrpf32le,\
-             zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
-        ));
+    if tonemap && let Some(transfer) = video.hdr {
+        chain.push(tonemap_filters(transfer));
     }
     chain.extend(rotation_filters(video.manual_rotation));
     chain.push(format!("fps=fps={fps}:start_time=0"));

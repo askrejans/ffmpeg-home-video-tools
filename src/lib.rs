@@ -25,6 +25,9 @@ pub mod tools;
 mod frame;
 mod transitions;
 
+/// Version of this library, for host diagnostics and cache keys.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub use discover::{ScanItem, ScanKind, ScanOptions, SortOrder, scan, sort_media};
 pub use error::{Error, Result};
 pub use events::{CancelToken, Event, Stage};
